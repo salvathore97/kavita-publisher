@@ -1,0 +1,410 @@
+import fs from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import archiver from 'archiver';
+import AdmZip from 'adm-zip';
+import type { ChapterKind, ChapterMeta, ChapterPage, LibraryType, SeriesMeta, SeriesStatus } from './types.js';
+
+export const DATA_DIR = process.env.DATA_DIR || '/data';
+const SERIES_ROOT = path.join(DATA_DIR, 'series');
+
+const LIBRARY_DIRS: Record<LibraryType, string> = {
+  manga: process.env.MANGA_DIR || '/manga',
+  comics: process.env.COMICS_DIR || '/comics',
+  books: process.env.BOOKS_DIR || '/books',
+};
+
+export async function ensureBaseDirs(): Promise<void> {
+  await fs.mkdir(SERIES_ROOT, { recursive: true });
+}
+
+export function sanitizeName(name: string): string {
+  const cleaned = name
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || 'Sin_Titulo';
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function naturalCompare(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+export function seriesDir(seriesId: string): string {
+  const safeId = seriesId.replace(/[^a-zA-Z0-9_-]/g, '');
+  return path.join(SERIES_ROOT, safeId);
+}
+
+export function chapterDir(seriesId: string, chapterId: string): string {
+  const safeChId = chapterId.replace(/[^a-zA-Z0-9_-]/g, '');
+  return path.join(seriesDir(seriesId), 'chapters', safeChId);
+}
+
+async function readSeriesMeta(seriesId: string): Promise<SeriesMeta | null> {
+  try {
+    const raw = await fs.readFile(path.join(seriesDir(seriesId), 'meta.json'), 'utf8');
+    return JSON.parse(raw) as SeriesMeta;
+  } catch {
+    return null;
+  }
+}
+
+async function writeSeriesMeta(meta: SeriesMeta): Promise<void> {
+  const dir = seriesDir(meta.id);
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+}
+
+export async function listAllSeries(): Promise<SeriesMeta[]> {
+  await ensureBaseDirs();
+  const entries = await fs.readdir(SERIES_ROOT, { withFileTypes: true });
+  const list: SeriesMeta[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const meta = await readSeriesMeta(entry.name);
+    if (meta) list.push(meta);
+  }
+  return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export async function getSeries(seriesId: string): Promise<SeriesMeta | null> {
+  return readSeriesMeta(seriesId);
+}
+
+export async function createSeries(input: {
+  title: string;
+  library: LibraryType;
+  author?: string;
+  artist?: string;
+  summary?: string;
+  genres?: string[];
+  status?: SeriesStatus;
+  language?: string;
+  createdBy: string;
+}): Promise<SeriesMeta> {
+  const now = new Date().toISOString();
+  const meta: SeriesMeta = {
+    id: crypto.randomUUID().slice(0, 12),
+    title: input.title.trim(),
+    library: input.library,
+    author: (input.author || '').trim(),
+    artist: (input.artist || '').trim(),
+    summary: (input.summary || '').trim(),
+    genres: Array.isArray(input.genres) ? input.genres.map((g) => g.trim()).filter(Boolean) : [],
+    status: input.status || 'Ongoing',
+    language: (input.language || 'es').trim(),
+    chapters: [],
+    createdBy: input.createdBy,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+export async function updateSeries(
+  seriesId: string,
+  patch: Partial<Pick<SeriesMeta, 'title' | 'library' | 'author' | 'artist' | 'summary' | 'genres' | 'status' | 'language'>>,
+): Promise<SeriesMeta | null> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return null;
+  if (patch.title !== undefined) meta.title = patch.title.trim();
+  if (patch.library !== undefined) meta.library = patch.library;
+  if (patch.author !== undefined) meta.author = patch.author.trim();
+  if (patch.artist !== undefined) meta.artist = patch.artist.trim();
+  if (patch.summary !== undefined) meta.summary = patch.summary.trim();
+  if (patch.genres !== undefined) meta.genres = patch.genres.map((g) => g.trim()).filter(Boolean);
+  if (patch.status !== undefined) meta.status = patch.status;
+  if (patch.language !== undefined) meta.language = patch.language.trim();
+  meta.updatedAt = new Date().toISOString();
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+export async function deleteSeries(seriesId: string): Promise<boolean> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return false;
+  await fs.rm(seriesDir(seriesId), { recursive: true, force: true });
+  return true;
+}
+
+export async function saveSeriesCover(seriesId: string, tempFilePath: string, originalName: string): Promise<SeriesMeta | null> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return null;
+  const ext = path.extname(originalName).toLowerCase() || '.jpg';
+  const coverFilename = `cover${ext}`;
+  const dest = path.join(seriesDir(seriesId), coverFilename);
+  if (meta.coverFile && meta.coverFile !== coverFilename) {
+    await fs.rm(path.join(seriesDir(seriesId), meta.coverFile), { force: true });
+  }
+  await fs.copyFile(tempFilePath, dest);
+  await fs.rm(tempFilePath, { force: true });
+  meta.coverFile = coverFilename;
+  meta.updatedAt = new Date().toISOString();
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+export async function addChapter(
+  seriesId: string,
+  input: {
+    number: string;
+    volume?: string;
+    title?: string;
+    kind: ChapterKind;
+    files: Array<{ path: string; originalname: string; size: number }>;
+  },
+): Promise<SeriesMeta | null> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return null;
+
+  const chapterId = crypto.randomUUID().slice(0, 10);
+  const cDir = chapterDir(seriesId, chapterId);
+  await fs.mkdir(cDir, { recursive: true });
+
+  const now = new Date().toISOString();
+  const pages: ChapterPage[] = [];
+  let archiveFile: string | undefined;
+
+  if (input.kind === 'images') {
+    const sorted = [...input.files].sort((a, b) => naturalCompare(a.originalname, b.originalname));
+    for (let i = 0; i < sorted.length; i++) {
+      const f = sorted[i];
+      const ext = path.extname(f.originalname).toLowerCase() || '.jpg';
+      const storedName = `${String(i + 1).padStart(4, '0')}_${crypto.randomBytes(3).toString('hex')}${ext}`;
+      await fs.copyFile(f.path, path.join(cDir, storedName));
+      await fs.rm(f.path, { force: true });
+      pages.push({
+        filename: storedName,
+        originalName: f.originalname,
+        size: f.size,
+      });
+    }
+  } else {
+    const f = input.files[0];
+    const ext = path.extname(f.originalname).toLowerCase() || `.${input.kind}`;
+    archiveFile = `source${ext}`;
+    await fs.copyFile(f.path, path.join(cDir, archiveFile));
+    await fs.rm(f.path, { force: true });
+  }
+
+  const chapter: ChapterMeta = {
+    id: chapterId,
+    number: input.number.trim(),
+    volume: (input.volume || '').trim(),
+    title: (input.title || '').trim(),
+    kind: input.kind,
+    pages,
+    archiveFile,
+    published: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  meta.chapters.push(chapter);
+  meta.updatedAt = now;
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+export async function reorderChapters(seriesId: string, orderedIds: string[]): Promise<SeriesMeta | null> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return null;
+  const byId = new Map(meta.chapters.map((c) => [c.id, c]));
+  const reordered: ChapterMeta[] = [];
+  for (const id of orderedIds) {
+    const ch = byId.get(id);
+    if (ch) {
+      reordered.push(ch);
+      byId.delete(id);
+    }
+  }
+  for (const remaining of byId.values()) {
+    reordered.push(remaining);
+  }
+  meta.chapters = reordered;
+  meta.updatedAt = new Date().toISOString();
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+export async function updateChapter(
+  seriesId: string,
+  chapterId: string,
+  patch: { number?: string; volume?: string; title?: string; pageOrder?: string[] },
+): Promise<SeriesMeta | null> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return null;
+  const ch = meta.chapters.find((c) => c.id === chapterId);
+  if (!ch) return null;
+
+  if (patch.number !== undefined) ch.number = patch.number.trim();
+  if (patch.volume !== undefined) ch.volume = patch.volume.trim();
+  if (patch.title !== undefined) ch.title = patch.title.trim();
+  if (patch.pageOrder && ch.kind === 'images') {
+    const byName = new Map(ch.pages.map((p) => [p.filename, p]));
+    const nextPages: ChapterPage[] = [];
+    for (const fn of patch.pageOrder) {
+      const p = byName.get(fn);
+      if (p) {
+        nextPages.push(p);
+        byName.delete(fn);
+      }
+    }
+    for (const rem of byName.values()) nextPages.push(rem);
+    ch.pages = nextPages;
+  }
+
+  ch.published = false;
+  ch.updatedAt = new Date().toISOString();
+  meta.updatedAt = ch.updatedAt;
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+export async function deleteChapter(seriesId: string, chapterId: string): Promise<SeriesMeta | null> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return null;
+  const idx = meta.chapters.findIndex((c) => c.id === chapterId);
+  if (idx === -1) return null;
+  const [removed] = meta.chapters.splice(idx, 1);
+  await fs.rm(chapterDir(seriesId, chapterId), { recursive: true, force: true });
+
+  if (removed.publishedFile) {
+    const targetPath = path.join(LIBRARY_DIRS[meta.library], sanitizeName(meta.title), removed.publishedFile);
+    await fs.rm(targetPath, { force: true });
+  }
+
+  meta.updatedAt = new Date().toISOString();
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+function buildComicInfoXml(series: SeriesMeta, chapter: ChapterMeta, pageCount?: number): string {
+  const lines = [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<ComicInfo xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
+    `  <Series>${escapeXml(series.title)}</Series>`,
+    chapter.title ? `  <Title>${escapeXml(chapter.title)}</Title>` : '',
+    chapter.number ? `  <Number>${escapeXml(chapter.number)}</Number>` : '',
+    chapter.volume ? `  <Volume>${escapeXml(chapter.volume)}</Volume>` : '',
+    series.author ? `  <Writer>${escapeXml(series.author)}</Writer>` : '',
+    series.artist ? `  <Penciller>${escapeXml(series.artist)}</Penciller>` : '',
+    series.summary ? `  <Summary>${escapeXml(series.summary)}</Summary>` : '',
+    series.genres.length > 0 ? `  <Genre>${escapeXml(series.genres.join(', '))}</Genre>` : '',
+    series.language ? `  <LanguageISO>${escapeXml(series.language)}</LanguageISO>` : '',
+    series.library === 'manga' ? '  <Manga>Yes</Manga>' : '',
+    pageCount !== undefined ? `  <PageCount>${pageCount}</PageCount>` : '',
+    '</ComicInfo>',
+  ].filter(Boolean);
+  return lines.join('\n');
+}
+
+function formatChapterFilename(seriesTitle: string, chapter: ChapterMeta, ext: string): string {
+  const safeSeries = sanitizeName(seriesTitle);
+  const numMatch = /^(\d+)(.*)$/.exec(chapter.number.trim());
+  const paddedNum = numMatch
+    ? `${numMatch[1].padStart(3, '0')}${numMatch[2]}`
+    : sanitizeName(chapter.number || '1');
+  const volPart = chapter.volume ? ` Vol.${sanitizeName(chapter.volume)}` : '';
+  const titlePart = chapter.title ? ` - ${sanitizeName(chapter.title)}` : '';
+  return `${safeSeries}${volPart} - Ch.${paddedNum}${titlePart}${ext}`;
+}
+
+async function createCbzFromImages(
+  cDir: string,
+  pages: ChapterPage[],
+  comicInfoXml: string,
+  destPath: string,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const output = createWriteStream(destPath);
+    const archive = archiver('zip', { zlib: { level: 6 } });
+    output.on('close', () => resolve());
+    output.on('error', reject);
+    archive.on('error', reject);
+    archive.pipe(output);
+
+    for (let i = 0; i < pages.length; i++) {
+      const p = pages[i];
+      const ext = path.extname(p.filename).toLowerCase() || '.jpg';
+      const entryName = `${String(i + 1).padStart(4, '0')}${ext}`;
+      archive.file(path.join(cDir, p.filename), { name: entryName });
+    }
+    archive.append(comicInfoXml, { name: 'ComicInfo.xml' });
+    void archive.finalize();
+  });
+}
+
+/** Packages and writes cover + all chapters (or a single chapter) into Kavita's library folder. */
+export async function publishToKavita(
+  seriesId: string,
+  onlyChapterId?: string,
+): Promise<{ series: SeriesMeta; publishedCount: number; targetDir: string }> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) throw new Error('Serie no encontrada');
+
+  const libRoot = LIBRARY_DIRS[meta.library];
+  const targetDir = path.join(libRoot, sanitizeName(meta.title));
+  await fs.mkdir(targetDir, { recursive: true });
+
+  if (meta.coverFile) {
+    const coverSrc = path.join(seriesDir(seriesId), meta.coverFile);
+    const coverExt = path.extname(meta.coverFile).toLowerCase() || '.jpg';
+    await fs.copyFile(coverSrc, path.join(targetDir, `cover${coverExt}`));
+  }
+
+  let publishedCount = 0;
+  const targets = onlyChapterId
+    ? meta.chapters.filter((c) => c.id === onlyChapterId)
+    : meta.chapters;
+
+  for (const ch of targets) {
+    const cDir = chapterDir(seriesId, ch.id);
+    const ext = ch.kind === 'epub' ? '.epub' : ch.kind === 'pdf' ? '.pdf' : '.cbz';
+    const outFilename = formatChapterFilename(meta.title, ch, ext);
+    const outPath = path.join(targetDir, outFilename);
+
+    if (ch.publishedFile && ch.publishedFile !== outFilename) {
+      await fs.rm(path.join(targetDir, ch.publishedFile), { force: true });
+    }
+
+    if (ch.kind === 'images') {
+      const xml = buildComicInfoXml(meta, ch, ch.pages.length);
+      await createCbzFromImages(cDir, ch.pages, xml, outPath);
+    } else if (ch.kind === 'cbz' && ch.archiveFile) {
+      const srcArchive = path.join(cDir, ch.archiveFile);
+      const zip = new AdmZip(srcArchive);
+      const existingXml = zip.getEntry('ComicInfo.xml');
+      if (existingXml) zip.deleteFile(existingXml);
+      const imageEntries = zip
+        .getEntries()
+        .filter((e) => !e.isDirectory && /\.(jpe?g|png|webp|gif|avif)$/i.test(e.entryName));
+      const xml = buildComicInfoXml(meta, ch, imageEntries.length || undefined);
+      zip.addFile('ComicInfo.xml', Buffer.from(xml, 'utf8'));
+      zip.writeZip(outPath);
+    } else if ((ch.kind === 'epub' || ch.kind === 'pdf') && ch.archiveFile) {
+      await fs.copyFile(path.join(cDir, ch.archiveFile), outPath);
+    }
+
+    ch.published = true;
+    ch.publishedFile = outFilename;
+    ch.publishedAt = new Date().toISOString();
+    publishedCount++;
+  }
+
+  meta.lastPublishedAt = new Date().toISOString();
+  meta.updatedAt = meta.lastPublishedAt;
+  await writeSeriesMeta(meta);
+  return { series: meta, publishedCount, targetDir };
+}
