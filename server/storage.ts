@@ -65,7 +65,172 @@ async function writeSeriesMeta(meta: SeriesMeta): Promise<void> {
   await fs.writeFile(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
 }
 
-export async function listAllSeries(): Promise<SeriesMeta[]> {
+function extractXmlTag(xml: string, tag: string): string {
+  const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'i').exec(xml);
+  if (!m) return '';
+  return m[1]
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .trim();
+}
+
+/** Scans /manga, /comics, /books for existing Kavita series not yet tracked in Publisher and imports them. */
+export async function syncExistingFromKavita(): Promise<number> {
+  await ensureBaseDirs();
+  const existing = await readAllSeriesOnly();
+  const trackedKeys = new Set(existing.map((s) => `${s.library}:${sanitizeName(s.title).toLowerCase()}`));
+  let imported = 0;
+
+  for (const library of ['manga', 'comics', 'books'] as LibraryType[]) {
+    const libRoot = LIBRARY_DIRS[library];
+    let entries;
+    try {
+      entries = await fs.readdir(libRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const folderName = entry.name;
+      if (folderName.startsWith('.')) continue;
+      if (trackedKeys.has(`${library}:${sanitizeName(folderName).toLowerCase()}`)) continue;
+
+      const folderPath = path.join(libRoot, folderName);
+      let files: string[] = [];
+      try {
+        files = (await fs.readdir(folderPath)).sort(naturalCompare);
+      } catch {
+        continue;
+      }
+
+      const chapterFiles = files.filter((f) => /\.(cbz|zip|epub|pdf)$/i.test(f));
+      const coverCandidate = files.find((f) => /^cover\.(jpe?g|png|webp|avif)$/i.test(f));
+      if (chapterFiles.length === 0 && !coverCandidate) continue;
+
+      const id = crypto.randomUUID().slice(0, 12);
+      const sDir = seriesDir(id);
+      await fs.mkdir(sDir, { recursive: true });
+
+      let title = folderName;
+      let author = '';
+      let artist = '';
+      let summary = '';
+      let genres: string[] = [];
+      let language = 'es';
+      let coverFile: string | undefined;
+
+      if (coverCandidate) {
+        const ext = path.extname(coverCandidate).toLowerCase() || '.jpg';
+        coverFile = `cover${ext}`;
+        await fs.copyFile(path.join(folderPath, coverCandidate), path.join(sDir, coverFile));
+      }
+
+      const now = new Date().toISOString();
+      const chapters: ChapterMeta[] = [];
+
+      for (let i = 0; i < chapterFiles.length; i++) {
+        const fname = chapterFiles[i];
+        const ext = path.extname(fname).toLowerCase();
+        const kind: ChapterKind = ext === '.epub' ? 'epub' : ext === '.pdf' ? 'pdf' : 'cbz';
+        const chId = crypto.randomUUID().slice(0, 10);
+        const cDir = chapterDir(id, chId);
+        await fs.mkdir(cDir, { recursive: true });
+        const archiveFile = `source${ext}`;
+        await fs.copyFile(path.join(folderPath, fname), path.join(cDir, archiveFile));
+
+        let chNum = String(i + 1);
+        let chVol = '';
+        let chTitle = '';
+
+        // Parse ComicInfo.xml and fallback cover if cbz/zip
+        if (kind === 'cbz') {
+          try {
+            const zip = new AdmZip(path.join(folderPath, fname));
+            const xmlEntry = zip.getEntry('ComicInfo.xml');
+            if (xmlEntry) {
+              const xml = xmlEntry.getData().toString('utf8');
+              if (i === 0) {
+                title = extractXmlTag(xml, 'Series') || title;
+                author = extractXmlTag(xml, 'Writer') || author;
+                artist = extractXmlTag(xml, 'Penciller') || artist;
+                summary = extractXmlTag(xml, 'Summary') || summary;
+                const g = extractXmlTag(xml, 'Genre');
+                if (g) genres = g.split(',').map((x) => x.trim()).filter(Boolean);
+                language = extractXmlTag(xml, 'LanguageISO') || language;
+              }
+              chNum = extractXmlTag(xml, 'Number') || chNum;
+              chVol = extractXmlTag(xml, 'Volume');
+              chTitle = extractXmlTag(xml, 'Title');
+            }
+            if (!coverFile) {
+              const firstImg = zip
+                .getEntries()
+                .filter((e) => !e.isDirectory && /\.(jpe?g|png|webp|avif)$/i.test(e.entryName))
+                .sort((a, b) => naturalCompare(a.entryName, b.entryName))[0];
+              if (firstImg) {
+                const imgExt = path.extname(firstImg.entryName).toLowerCase() || '.jpg';
+                coverFile = `cover${imgExt}`;
+                await fs.writeFile(path.join(sDir, coverFile), firstImg.getData());
+              }
+            }
+          } catch {
+            // Ignore malformed zip metadata
+          }
+        }
+
+        // Try extracting chapter number from filename if not in XML
+        const numFromFile = /(?:ch(?:apter)?\.?\s*|cap(?:ítulo|itulo)?\.?\s*|#)(\d+(?:\.\d+)?)/i.exec(fname);
+        if (chNum === String(i + 1) && numFromFile) {
+          chNum = numFromFile[1];
+        }
+
+        chapters.push({
+          id: chId,
+          number: chNum,
+          volume: chVol,
+          title: chTitle || path.basename(fname, ext),
+          kind,
+          pages: [],
+          archiveFile,
+          published: true,
+          publishedFile: fname,
+          publishedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+
+      const meta: SeriesMeta = {
+        id,
+        title,
+        library,
+        author,
+        artist,
+        summary,
+        genres,
+        status: 'Ongoing',
+        language,
+        coverFile,
+        chapters,
+        createdBy: 'kavita-sync',
+        createdAt: now,
+        updatedAt: now,
+        lastPublishedAt: now,
+      };
+      await writeSeriesMeta(meta);
+      trackedKeys.add(`${library}:${sanitizeName(title).toLowerCase()}`);
+      imported++;
+    }
+  }
+
+  return imported;
+}
+
+async function readAllSeriesOnly(): Promise<SeriesMeta[]> {
   await ensureBaseDirs();
   const entries = await fs.readdir(SERIES_ROOT, { withFileTypes: true });
   const list: SeriesMeta[] = [];
@@ -75,6 +240,11 @@ export async function listAllSeries(): Promise<SeriesMeta[]> {
     if (meta) list.push(meta);
   }
   return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export async function listAllSeries(): Promise<SeriesMeta[]> {
+  await syncExistingFromKavita();
+  return readAllSeriesOnly();
 }
 
 export async function getSeries(seriesId: string): Promise<SeriesMeta | null> {
