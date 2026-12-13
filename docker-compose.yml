@@ -1,0 +1,26 @@
+services:
+  publisher:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    expose:
+      - "3000"
+    environment:
+      - NODE_ENV=production
+      - KAVITA_URL=${KAVITA_URL:-https://kavita.salvathore.lat}
+      - SESSION_SECRET=${SESSION_SECRET}
+    volumes:
+      - publisher-data:/data
+      - uvsfqgwjjsxncfiwcfrbsync-kavita-manga:/manga
+      - uvsfqgwjjsxncfiwcfrbsync-kavita-comics:/comics
+      - uvsfqgwjjsxncfiwcfrbsync-kavita-books:/books
+
+volumes:
+  publisher-data:
+  uvsfqgwjjsxncfiwcfrbsync-kavita-manga:
+    external: true
+  uvsfqgwjjsxncfiwcfrbsync-kavita-comics:
+    external: true
+  uvsfqgwjjsxncfiwcfrbsync-kavita-books:
+    external: true
