@@ -209,6 +209,7 @@ app.post('/api/series/:id/cover', requireAuth, upload.single('cover'), async (re
       updated.title,
       coverPath,
     );
+    void fetch('https://eidolon.salvathore.lat/api/sync-notify', { method: 'POST' }).catch(() => {});
   }
   res.json({ series: updated, coverSynced });
 });
@@ -362,6 +363,7 @@ app.post('/api/series/:id/publish', requireAuth, async (req: AuthenticatedReques
         result.coverPath,
       );
     }
+    void fetch('https://eidolon.salvathore.lat/api/sync-notify', { method: 'POST' }).catch(() => {});
     res.json({ ...result, scan, coverSynced });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Error al publicar en Kavita' });
