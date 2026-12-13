@@ -5,6 +5,7 @@ import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import {
   COOKIE_NAME,
+  KAVITA_URL,
   loginWithKavita,
   requireAuth,
   setSessionCookie,
@@ -21,6 +22,7 @@ import {
   deleteSeries,
   ensureBaseDirs,
   getSeries,
+  getVolumeStats,
   listAllSeries,
   publishToKavita,
   reorderChapters,
@@ -47,8 +49,25 @@ const upload = multer({
   },
 });
 
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true });
+app.get('/api/health', async (_req, res) => {
+  const volumes = await getVolumeStats();
+  let kavitaReachable = false;
+  try {
+    const r = await fetch(`${KAVITA_URL}/api/Server/server-info-slim`, { signal: AbortSignal.timeout(4000) });
+    kavitaReachable = r.status > 0;
+  } catch {
+    kavitaReachable = false;
+  }
+  res.json({
+    ok: true,
+    kavitaUrl: KAVITA_URL,
+    kavitaReachable,
+    volumeCounts: {
+      manga: volumes.manga.entries.length,
+      comics: volumes.comics.entries.length,
+      books: volumes.books.entries.length,
+    },
+  });
 });
 
 app.post('/api/auth/login', async (req, res) => {

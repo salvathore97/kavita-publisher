@@ -77,6 +77,40 @@ function extractXmlTag(xml: string, tag: string): string {
     .trim();
 }
 
+export async function getVolumeStats(): Promise<Record<LibraryType, { exists: boolean; entries: string[] }>> {
+  const result = {} as Record<LibraryType, { exists: boolean; entries: string[] }>;
+  for (const lib of ['manga', 'comics', 'books'] as LibraryType[]) {
+    try {
+      const items = await fs.readdir(LIBRARY_DIRS[lib]);
+      result[lib] = { exists: true, entries: items.slice(0, 50) };
+    } catch {
+      result[lib] = { exists: false, entries: [] };
+    }
+  }
+  return result;
+}
+
+async function collectFilesRecursive(dir: string, depth = 0): Promise<string[]> {
+  if (depth > 3) return [];
+  const out: string[] = [];
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const e of entries) {
+    if (e.name.startsWith('.')) continue;
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      out.push(...(await collectFilesRecursive(full, depth + 1)));
+    } else {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
 /** Scans /manga, /comics, /books for existing Kavita series not yet tracked in Publisher and imports them. */
 export async function syncExistingFromKavita(): Promise<number> {
   await ensureBaseDirs();
@@ -94,21 +128,22 @@ export async function syncExistingFromKavita(): Promise<number> {
     }
 
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const folderName = entry.name;
-      if (folderName.startsWith('.')) continue;
+      if (entry.name.startsWith('.')) continue;
+      const folderName = entry.isDirectory() ? entry.name : path.basename(entry.name, path.extname(entry.name));
       if (trackedKeys.has(`${library}:${sanitizeName(folderName).toLowerCase()}`)) continue;
 
-      const folderPath = path.join(libRoot, folderName);
-      let files: string[] = [];
-      try {
-        files = (await fs.readdir(folderPath)).sort(naturalCompare);
-      } catch {
+      const folderPath = path.join(libRoot, entry.name);
+      let allFiles: string[] = [];
+      if (entry.isDirectory()) {
+        allFiles = (await collectFilesRecursive(folderPath)).sort(naturalCompare);
+      } else if (/\.(cbz|zip|epub|pdf)$/i.test(entry.name)) {
+        allFiles = [folderPath];
+      } else {
         continue;
       }
 
-      const chapterFiles = files.filter((f) => /\.(cbz|zip|epub|pdf)$/i.test(f));
-      const coverCandidate = files.find((f) => /^cover\.(jpe?g|png|webp|avif)$/i.test(f));
+      const chapterFiles = allFiles.filter((f) => /\.(cbz|zip|epub|pdf)$/i.test(f));
+      const coverCandidate = allFiles.find((f) => /^cover\.(jpe?g|png|webp|avif)$/i.test(path.basename(f)));
       if (chapterFiles.length === 0 && !coverCandidate) continue;
 
       const id = crypto.randomUUID().slice(0, 12);
@@ -126,21 +161,23 @@ export async function syncExistingFromKavita(): Promise<number> {
       if (coverCandidate) {
         const ext = path.extname(coverCandidate).toLowerCase() || '.jpg';
         coverFile = `cover${ext}`;
-        await fs.copyFile(path.join(folderPath, coverCandidate), path.join(sDir, coverFile));
+        await fs.copyFile(coverCandidate, path.join(sDir, coverFile));
       }
 
       const now = new Date().toISOString();
       const chapters: ChapterMeta[] = [];
 
       for (let i = 0; i < chapterFiles.length; i++) {
-        const fname = chapterFiles[i];
+        const fullFilePath = chapterFiles[i];
+        const fname = path.basename(fullFilePath);
+        const relFile = entry.isDirectory() ? path.relative(folderPath, fullFilePath) : fname;
         const ext = path.extname(fname).toLowerCase();
         const kind: ChapterKind = ext === '.epub' ? 'epub' : ext === '.pdf' ? 'pdf' : 'cbz';
         const chId = crypto.randomUUID().slice(0, 10);
         const cDir = chapterDir(id, chId);
         await fs.mkdir(cDir, { recursive: true });
         const archiveFile = `source${ext}`;
-        await fs.copyFile(path.join(folderPath, fname), path.join(cDir, archiveFile));
+        await fs.copyFile(fullFilePath, path.join(cDir, archiveFile));
 
         let chNum = String(i + 1);
         let chVol = '';
@@ -149,7 +186,7 @@ export async function syncExistingFromKavita(): Promise<number> {
         // Parse ComicInfo.xml and fallback cover if cbz/zip
         if (kind === 'cbz') {
           try {
-            const zip = new AdmZip(path.join(folderPath, fname));
+            const zip = new AdmZip(fullFilePath);
             const xmlEntry = zip.getEntry('ComicInfo.xml');
             if (xmlEntry) {
               const xml = xmlEntry.getData().toString('utf8');
@@ -197,7 +234,7 @@ export async function syncExistingFromKavita(): Promise<number> {
           pages: [],
           archiveFile,
           published: true,
-          publishedFile: fname,
+          publishedFile: relFile,
           publishedAt: now,
           createdAt: now,
           updatedAt: now,
