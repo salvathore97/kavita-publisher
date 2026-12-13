@@ -7,29 +7,38 @@ import {
   COOKIE_NAME,
   KAVITA_URL,
   loginWithKavita,
+  purgeAllKavitaSeries,
   requireAuth,
   setSessionCookie,
   signSessionCookie,
+  syncCoverToKavita,
   triggerKavitaScan,
   type AuthenticatedRequest,
 } from './auth.js';
 import {
   addChapter,
+  appendChapterPages,
   chapterDir,
   createSeries,
   DATA_DIR,
   deleteChapter,
+  deleteChapterPage,
   deleteSeries,
   ensureBaseDirs,
   getSeries,
   getVolumeStats,
+  KAVITA_PURGE_MARKER,
   listAllSeries,
   publishToKavita,
   reorderChapters,
+  runOneTimeResetIfNeeded,
   saveSeriesCover,
   seriesDir,
+  syncExistingFromKavita,
+  unpackChapterArchive,
   updateChapter,
   updateSeries,
+  wipeAllStorage,
 } from './storage.js';
 import type { ChapterKind, LibraryType, SeriesStatus } from './types.js';
 
@@ -44,7 +53,7 @@ app.use(cookieParser());
 const upload = multer({
   dest: UPLOAD_TMP,
   limits: {
-    fileSize: 512 * 1024 * 1024, // 512 MB per file
+    fileSize: 512 * 1024 * 1024,
     files: 500,
   },
 });
@@ -95,9 +104,32 @@ app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ username: req.user?.username, roles: req.user?.roles ?? [] });
 });
 
-app.get('/api/series', requireAuth, async (_req, res) => {
+app.get('/api/series', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    await fs.access(KAVITA_PURGE_MARKER);
+    if (req.user?.kavitaToken) {
+      await purgeAllKavitaSeries(req.user.kavitaToken);
+      await fs.rm(KAVITA_PURGE_MARKER, { force: true });
+    }
+  } catch {
+    // No pending purge
+  }
   const series = await listAllSeries();
   res.json({ series });
+});
+
+app.post('/api/series/sync', requireAuth, async (_req, res) => {
+  const imported = await syncExistingFromKavita();
+  const series = await listAllSeries();
+  res.json({ imported, series });
+});
+
+app.post('/api/admin/wipe-all', requireAuth, async (req: AuthenticatedRequest, res) => {
+  await wipeAllStorage();
+  const deletedInKavita = req.user?.kavitaToken
+    ? await purgeAllKavitaSeries(req.user.kavitaToken)
+    : 0;
+  res.json({ ok: true, deletedInKavita, series: [] });
 });
 
 app.post('/api/series', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -143,11 +175,15 @@ app.patch('/api/series/:id', requireAuth, async (req, res) => {
   res.json({ series: updated });
 });
 
-app.delete('/api/series/:id', requireAuth, async (req, res) => {
+app.delete('/api/series/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const existing = await getSeries(String(req.params.id));
   const ok = await deleteSeries(String(req.params.id));
   if (!ok) {
     res.status(404).json({ error: 'Serie no encontrada' });
     return;
+  }
+  if (existing && req.user?.kavitaToken) {
+    void triggerKavitaScan(req.user.kavitaToken, existing.library, true);
   }
   res.json({ ok: true });
 });
@@ -227,6 +263,56 @@ app.patch('/api/series/:id/chapters/reorder', requireAuth, async (req, res) => {
   res.json({ series: updated });
 });
 
+app.post('/api/series/:id/chapters/:chapterId/unpack', requireAuth, async (req, res) => {
+  try {
+    const updated = await unpackChapterArchive(String(req.params.id), String(req.params.chapterId));
+    if (!updated) {
+      res.status(404).json({ error: 'Serie o capítulo no encontrado' });
+      return;
+    }
+    res.json({ series: updated });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo descomprimir .cbz' });
+  }
+});
+
+app.post(
+  '/api/series/:id/chapters/:chapterId/pages',
+  requireAuth,
+  upload.array('files', 500),
+  async (req, res) => {
+    const files = (req.files as Express.Multer.File[]) || [];
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Debes seleccionar imágenes' });
+      return;
+    }
+    const updated = await appendChapterPages(
+      String(req.params.id),
+      String(req.params.chapterId),
+      files,
+    );
+    if (!updated) {
+      await Promise.all(files.map((f) => fs.rm(f.path, { force: true })));
+      res.status(404).json({ error: 'Serie o capítulo no encontrado' });
+      return;
+    }
+    res.json({ series: updated });
+  },
+);
+
+app.delete('/api/series/:id/chapters/:chapterId/pages/:filename', requireAuth, async (req, res) => {
+  const updated = await deleteChapterPage(
+    String(req.params.id),
+    String(req.params.chapterId),
+    String(req.params.filename),
+  );
+  if (!updated) {
+    res.status(404).json({ error: 'Serie o capítulo no encontrado' });
+    return;
+  }
+  res.json({ series: updated });
+});
+
 app.patch('/api/series/:id/chapters/:chapterId', requireAuth, async (req, res) => {
   const updated = await updateChapter(String(req.params.id), String(req.params.chapterId), req.body);
   if (!updated) {
@@ -254,8 +340,18 @@ app.post('/api/series/:id/publish', requireAuth, async (req: AuthenticatedReques
   const { chapterId } = (req.body || {}) as { chapterId?: string };
   try {
     const result = await publishToKavita(String(req.params.id), chapterId);
-    const scan = await triggerKavitaScan(req.user?.kavitaToken || '', result.series.library);
-    res.json({ ...result, scan });
+    const kavitaToken = req.user?.kavitaToken || '';
+    const scan = await triggerKavitaScan(kavitaToken, result.series.library, true);
+    let coverSynced = false;
+    if (result.coverPath && kavitaToken) {
+      coverSynced = await syncCoverToKavita(
+        kavitaToken,
+        scan.libraryId,
+        result.series.title,
+        result.coverPath,
+      );
+    }
+    res.json({ ...result, scan, coverSynced });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Error al publicar en Kavita' });
   }
@@ -270,6 +366,7 @@ app.get('*', (_req, res) => {
 
 await ensureBaseDirs();
 await fs.mkdir(UPLOAD_TMP, { recursive: true });
+await runOneTimeResetIfNeeded();
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Kavita Publisher listening on :${PORT}`);
 });

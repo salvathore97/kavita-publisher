@@ -26,6 +26,13 @@ export const api = {
   logout: () => jsonReq<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
   listSeries: () => jsonReq<{ series: SeriesMeta[] }>('/api/series'),
+  syncFromKavita: () =>
+    jsonReq<{ imported: number; series: SeriesMeta[] }>('/api/series/sync', { method: 'POST' }),
+  wipeAll: () =>
+    jsonReq<{ ok: boolean; deletedInKavita: number; series: SeriesMeta[] }>('/api/admin/wipe-all', {
+      method: 'POST',
+    }),
+
   createSeries: (payload: {
     title: string;
     library: LibraryType;
@@ -74,6 +81,28 @@ export const api = {
     });
   },
 
+  unpackChapter: (id: string, chapterId: string) =>
+    jsonReq<{ series: SeriesMeta }>(`/api/series/${id}/chapters/${chapterId}/unpack`, {
+      method: 'POST',
+    }),
+
+  addChapterPages: (id: string, chapterId: string, files: File[]) => {
+    const fd = new FormData();
+    for (const f of files) {
+      fd.append('files', f);
+    }
+    return jsonReq<{ series: SeriesMeta }>(`/api/series/${id}/chapters/${chapterId}/pages`, {
+      method: 'POST',
+      body: fd,
+    });
+  },
+
+  deleteChapterPage: (id: string, chapterId: string, filename: string) =>
+    jsonReq<{ series: SeriesMeta }>(
+      `/api/series/${id}/chapters/${chapterId}/pages/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' },
+    ),
+
   reorderChapters: (id: string, orderedIds: string[]) =>
     jsonReq<{ series: SeriesMeta }>(`/api/series/${id}/chapters/reorder`, {
       method: 'PATCH',
@@ -100,6 +129,7 @@ export const api = {
       series: SeriesMeta;
       publishedCount: number;
       targetDir: string;
+      coverSynced: boolean;
       scan: { scanned: boolean; message: string };
     }>(`/api/series/${id}/publish`, {
       method: 'POST',

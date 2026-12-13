@@ -8,6 +8,8 @@ import type { ChapterKind, ChapterMeta, ChapterPage, LibraryType, SeriesMeta, Se
 
 export const DATA_DIR = process.env.DATA_DIR || '/data';
 const SERIES_ROOT = path.join(DATA_DIR, 'series');
+const RESET_MARKER = path.join(DATA_DIR, '.reset_v2_done');
+export const KAVITA_PURGE_MARKER = path.join(DATA_DIR, '.kavita_purge_pending');
 
 const LIBRARY_DIRS: Record<LibraryType, string> = {
   manga: process.env.MANGA_DIR || '/manga',
@@ -17,6 +19,46 @@ const LIBRARY_DIRS: Record<LibraryType, string> = {
 
 export async function ensureBaseDirs(): Promise<void> {
   await fs.mkdir(SERIES_ROOT, { recursive: true });
+}
+
+export async function wipeAllStorage(): Promise<void> {
+  await ensureBaseDirs();
+  for (const dir of [SERIES_ROOT, LIBRARY_DIRS.manga, LIBRARY_DIRS.comics, LIBRARY_DIRS.books]) {
+    try {
+      const entries = await fs.readdir(dir);
+      for (const name of entries) {
+        await fs.rm(path.join(dir, name), { recursive: true, force: true });
+      }
+    } catch {
+      // Ignore if directory is unavailable
+    }
+  }
+}
+
+/** Runs once on v2 upgrade to wipe leftover duplicate Eidolon files from Kavita volumes. */
+export async function runOneTimeResetIfNeeded(): Promise<void> {
+  await ensureBaseDirs();
+  try {
+    await fs.access(RESET_MARKER);
+    return;
+  } catch {
+    await wipeAllStorage();
+    await fs.writeFile(RESET_MARKER, new Date().toISOString(), 'utf8');
+    await fs.writeFile(KAVITA_PURGE_MARKER, '1', 'utf8');
+  }
+}
+
+export async function getVolumeStats(): Promise<Record<LibraryType, { exists: boolean; entries: string[] }>> {
+  const result = {} as Record<LibraryType, { exists: boolean; entries: string[] }>;
+  for (const lib of ['manga', 'comics', 'books'] as LibraryType[]) {
+    try {
+      const items = await fs.readdir(LIBRARY_DIRS[lib]);
+      result[lib] = { exists: true, entries: items.slice(0, 50) };
+    } catch {
+      result[lib] = { exists: false, entries: [] };
+    }
+  }
+  return result;
 }
 
 export function sanitizeName(name: string): string {
@@ -77,19 +119,6 @@ function extractXmlTag(xml: string, tag: string): string {
     .trim();
 }
 
-export async function getVolumeStats(): Promise<Record<LibraryType, { exists: boolean; entries: string[] }>> {
-  const result = {} as Record<LibraryType, { exists: boolean; entries: string[] }>;
-  for (const lib of ['manga', 'comics', 'books'] as LibraryType[]) {
-    try {
-      const items = await fs.readdir(LIBRARY_DIRS[lib]);
-      result[lib] = { exists: true, entries: items.slice(0, 50) };
-    } catch {
-      result[lib] = { exists: false, entries: [] };
-    }
-  }
-  return result;
-}
-
 async function collectFilesRecursive(dir: string, depth = 0): Promise<string[]> {
   if (depth > 3) return [];
   const out: string[] = [];
@@ -109,6 +138,30 @@ async function collectFilesRecursive(dir: string, depth = 0): Promise<string[]> 
     }
   }
   return out;
+}
+
+/** Extracts image entries from a .cbz/.zip into cDir and returns ChapterPage[]. */
+async function extractImagesFromArchive(archivePath: string, cDir: string): Promise<ChapterPage[]> {
+  const zip = new AdmZip(archivePath);
+  const imageEntries = zip
+    .getEntries()
+    .filter((e) => !e.isDirectory && /\.(jpe?g|png|webp|gif|avif)$/i.test(e.entryName))
+    .sort((a, b) => naturalCompare(a.entryName, b.entryName));
+
+  const pages: ChapterPage[] = [];
+  for (let i = 0; i < imageEntries.length; i++) {
+    const entry = imageEntries[i];
+    const data = entry.getData();
+    const ext = path.extname(entry.entryName).toLowerCase() || '.jpg';
+    const storedName = `${String(i + 1).padStart(4, '0')}_${crypto.randomBytes(3).toString('hex')}${ext}`;
+    await fs.writeFile(path.join(cDir, storedName), data);
+    pages.push({
+      filename: storedName,
+      originalName: path.basename(entry.entryName),
+      size: data.length,
+    });
+  }
+  return pages;
 }
 
 /** Scans /manga, /comics, /books for existing Kavita series not yet tracked in Publisher and imports them. */
@@ -172,18 +225,17 @@ export async function syncExistingFromKavita(): Promise<number> {
         const fname = path.basename(fullFilePath);
         const relFile = entry.isDirectory() ? path.relative(folderPath, fullFilePath) : fname;
         const ext = path.extname(fname).toLowerCase();
-        const kind: ChapterKind = ext === '.epub' ? 'epub' : ext === '.pdf' ? 'pdf' : 'cbz';
+        let kind: ChapterKind = ext === '.epub' ? 'epub' : ext === '.pdf' ? 'pdf' : 'cbz';
         const chId = crypto.randomUUID().slice(0, 10);
         const cDir = chapterDir(id, chId);
         await fs.mkdir(cDir, { recursive: true });
-        const archiveFile = `source${ext}`;
-        await fs.copyFile(fullFilePath, path.join(cDir, archiveFile));
 
         let chNum = String(i + 1);
         let chVol = '';
         let chTitle = '';
+        let pages: ChapterPage[] = [];
+        let archiveFile: string | undefined;
 
-        // Parse ComicInfo.xml and fallback cover if cbz/zip
         if (kind === 'cbz') {
           try {
             const zip = new AdmZip(fullFilePath);
@@ -203,23 +255,27 @@ export async function syncExistingFromKavita(): Promise<number> {
               chVol = extractXmlTag(xml, 'Volume');
               chTitle = extractXmlTag(xml, 'Title');
             }
-            if (!coverFile) {
-              const firstImg = zip
-                .getEntries()
-                .filter((e) => !e.isDirectory && /\.(jpe?g|png|webp|avif)$/i.test(e.entryName))
-                .sort((a, b) => naturalCompare(a.entryName, b.entryName))[0];
-              if (firstImg) {
-                const imgExt = path.extname(firstImg.entryName).toLowerCase() || '.jpg';
-                coverFile = `cover${imgExt}`;
-                await fs.writeFile(path.join(sDir, coverFile), firstImg.getData());
-              }
+            pages = await extractImagesFromArchive(fullFilePath, cDir);
+            if (pages.length > 0) {
+              kind = 'images';
+            } else {
+              archiveFile = `source${ext}`;
+              await fs.copyFile(fullFilePath, path.join(cDir, archiveFile));
+            }
+            if (!coverFile && pages.length > 0) {
+              const imgExt = path.extname(pages[0].filename).toLowerCase() || '.jpg';
+              coverFile = `cover${imgExt}`;
+              await fs.copyFile(path.join(cDir, pages[0].filename), path.join(sDir, coverFile));
             }
           } catch {
-            // Ignore malformed zip metadata
+            archiveFile = `source${ext}`;
+            await fs.copyFile(fullFilePath, path.join(cDir, archiveFile));
           }
+        } else {
+          archiveFile = `source${ext}`;
+          await fs.copyFile(fullFilePath, path.join(cDir, archiveFile));
         }
 
-        // Try extracting chapter number from filename if not in XML
         const numFromFile = /(?:ch(?:apter)?\.?\s*|cap(?:ítulo|itulo)?\.?\s*|#)(\d+(?:\.\d+)?)/i.exec(fname);
         if (chNum === String(i + 1) && numFromFile) {
           chNum = numFromFile[1];
@@ -231,7 +287,7 @@ export async function syncExistingFromKavita(): Promise<number> {
           volume: chVol,
           title: chTitle || path.basename(fname, ext),
           kind,
-          pages: [],
+          pages,
           archiveFile,
           published: true,
           publishedFile: relFile,
@@ -280,7 +336,6 @@ async function readAllSeriesOnly(): Promise<SeriesMeta[]> {
 }
 
 export async function listAllSeries(): Promise<SeriesMeta[]> {
-  await syncExistingFromKavita();
   return readAllSeriesOnly();
 }
 
@@ -342,6 +397,8 @@ export async function deleteSeries(seriesId: string): Promise<boolean> {
   const meta = await readSeriesMeta(seriesId);
   if (!meta) return false;
   await fs.rm(seriesDir(seriesId), { recursive: true, force: true });
+  const targetDir = path.join(LIBRARY_DIRS[meta.library], sanitizeName(meta.title));
+  await fs.rm(targetDir, { recursive: true, force: true }).catch(() => {});
   return true;
 }
 
@@ -380,7 +437,8 @@ export async function addChapter(
   await fs.mkdir(cDir, { recursive: true });
 
   const now = new Date().toISOString();
-  const pages: ChapterPage[] = [];
+  let finalKind: ChapterKind = input.kind;
+  let pages: ChapterPage[] = [];
   let archiveFile: string | undefined;
 
   if (input.kind === 'images') {
@@ -397,6 +455,24 @@ export async function addChapter(
         size: f.size,
       });
     }
+  } else if (input.kind === 'cbz') {
+    // Automatically unpack .cbz / .zip into editable pages
+    const f = input.files[0];
+    try {
+      pages = await extractImagesFromArchive(f.path, cDir);
+      if (pages.length > 0) {
+        finalKind = 'images';
+        await fs.rm(f.path, { force: true });
+      } else {
+        archiveFile = 'source.cbz';
+        await fs.copyFile(f.path, path.join(cDir, archiveFile));
+        await fs.rm(f.path, { force: true });
+      }
+    } catch {
+      archiveFile = 'source.cbz';
+      await fs.copyFile(f.path, path.join(cDir, archiveFile));
+      await fs.rm(f.path, { force: true });
+    }
   } else {
     const f = input.files[0];
     const ext = path.extname(f.originalname).toLowerCase() || `.${input.kind}`;
@@ -410,7 +486,7 @@ export async function addChapter(
     number: input.number.trim(),
     volume: (input.volume || '').trim(),
     title: (input.title || '').trim(),
-    kind: input.kind,
+    kind: finalKind,
     pages,
     archiveFile,
     published: false,
@@ -420,6 +496,82 @@ export async function addChapter(
 
   meta.chapters.push(chapter);
   meta.updatedAt = now;
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+/** Unpacks an existing .cbz chapter into editable pages if it was not unpacked yet. */
+export async function unpackChapterArchive(seriesId: string, chapterId: string): Promise<SeriesMeta | null> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return null;
+  const ch = meta.chapters.find((c) => c.id === chapterId);
+  if (!ch) return null;
+  if (ch.kind === 'images' || ch.kind !== 'cbz' || !ch.archiveFile) return meta;
+
+  const cDir = chapterDir(seriesId, chapterId);
+  const srcPath = path.join(cDir, ch.archiveFile);
+  const pages = await extractImagesFromArchive(srcPath, cDir);
+  if (pages.length === 0) {
+    throw new Error('El archivo .cbz no contiene imágenes editables');
+  }
+  await fs.rm(srcPath, { force: true });
+  ch.kind = 'images';
+  ch.archiveFile = undefined;
+  ch.pages = pages;
+  ch.published = false;
+  ch.updatedAt = new Date().toISOString();
+  meta.updatedAt = ch.updatedAt;
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+export async function appendChapterPages(
+  seriesId: string,
+  chapterId: string,
+  files: Array<{ path: string; originalname: string; size: number }>,
+): Promise<SeriesMeta | null> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return null;
+  const ch = meta.chapters.find((c) => c.id === chapterId);
+  if (!ch || ch.kind !== 'images') return null;
+
+  const cDir = chapterDir(seriesId, chapterId);
+  await fs.mkdir(cDir, { recursive: true });
+  const sorted = [...files].sort((a, b) => naturalCompare(a.originalname, b.originalname));
+  const startIdx = ch.pages.length;
+
+  for (let i = 0; i < sorted.length; i++) {
+    const f = sorted[i];
+    const ext = path.extname(f.originalname).toLowerCase() || '.jpg';
+    const storedName = `${String(startIdx + i + 1).padStart(4, '0')}_${crypto.randomBytes(3).toString('hex')}${ext}`;
+    await fs.copyFile(f.path, path.join(cDir, storedName));
+    await fs.rm(f.path, { force: true });
+    ch.pages.push({
+      filename: storedName,
+      originalName: f.originalname,
+      size: f.size,
+    });
+  }
+
+  ch.published = false;
+  ch.updatedAt = new Date().toISOString();
+  meta.updatedAt = ch.updatedAt;
+  await writeSeriesMeta(meta);
+  return meta;
+}
+
+export async function deleteChapterPage(seriesId: string, chapterId: string, filename: string): Promise<SeriesMeta | null> {
+  const meta = await readSeriesMeta(seriesId);
+  if (!meta) return null;
+  const ch = meta.chapters.find((c) => c.id === chapterId);
+  if (!ch || ch.kind !== 'images') return null;
+
+  const safeName = path.basename(filename);
+  ch.pages = ch.pages.filter((p) => p.filename !== safeName);
+  await fs.rm(path.join(chapterDir(seriesId, chapterId), safeName), { force: true });
+  ch.published = false;
+  ch.updatedAt = new Date().toISOString();
+  meta.updatedAt = ch.updatedAt;
   await writeSeriesMeta(meta);
   return meta;
 }
@@ -557,7 +709,7 @@ async function createCbzFromImages(
 export async function publishToKavita(
   seriesId: string,
   onlyChapterId?: string,
-): Promise<{ series: SeriesMeta; publishedCount: number; targetDir: string }> {
+): Promise<{ series: SeriesMeta; publishedCount: number; targetDir: string; coverPath?: string }> {
   const meta = await readSeriesMeta(seriesId);
   if (!meta) throw new Error('Serie no encontrada');
 
@@ -565,10 +717,18 @@ export async function publishToKavita(
   const targetDir = path.join(libRoot, sanitizeName(meta.title));
   await fs.mkdir(targetDir, { recursive: true });
 
+  // Remove old cover files in targetDir so only the latest cover.<ext> exists
+  let coverPath: string | undefined;
   if (meta.coverFile) {
+    for (const existingFile of await fs.readdir(targetDir)) {
+      if (/^cover\./i.test(existingFile)) {
+        await fs.rm(path.join(targetDir, existingFile), { force: true });
+      }
+    }
     const coverSrc = path.join(seriesDir(seriesId), meta.coverFile);
     const coverExt = path.extname(meta.coverFile).toLowerCase() || '.jpg';
-    await fs.copyFile(coverSrc, path.join(targetDir, `cover${coverExt}`));
+    coverPath = path.join(targetDir, `cover${coverExt}`);
+    await fs.copyFile(coverSrc, coverPath);
   }
 
   let publishedCount = 0;
@@ -576,11 +736,15 @@ export async function publishToKavita(
     ? meta.chapters.filter((c) => c.id === onlyChapterId)
     : meta.chapters;
 
+  const expectedFiles = new Set<string>();
+  if (coverPath) expectedFiles.add(path.basename(coverPath));
+
   for (const ch of targets) {
     const cDir = chapterDir(seriesId, ch.id);
     const ext = ch.kind === 'epub' ? '.epub' : ch.kind === 'pdf' ? '.pdf' : '.cbz';
     const outFilename = formatChapterFilename(meta.title, ch, ext);
     const outPath = path.join(targetDir, outFilename);
+    expectedFiles.add(outFilename);
 
     if (ch.publishedFile && ch.publishedFile !== outFilename) {
       await fs.rm(path.join(targetDir, ch.publishedFile), { force: true });
@@ -610,8 +774,17 @@ export async function publishToKavita(
     publishedCount++;
   }
 
+  // On full series publish, purge any stale/orphan files in targetDir to guarantee zero duplicates
+  if (!onlyChapterId) {
+    for (const existing of await fs.readdir(targetDir)) {
+      if (!expectedFiles.has(existing)) {
+        await fs.rm(path.join(targetDir, existing), { recursive: true, force: true });
+      }
+    }
+  }
+
   meta.lastPublishedAt = new Date().toISOString();
   meta.updatedAt = meta.lastPublishedAt;
   await writeSeriesMeta(meta);
-  return { series: meta, publishedCount, targetDir };
+  return { series: meta, publishedCount, targetDir, coverPath };
 }

@@ -8,12 +8,15 @@ import {
   Image as ImageIcon,
   Layers,
   LogOut,
+  Pencil,
   Plus,
+  RefreshCw,
   Send,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { api } from './api';
+import { ChapterEditModal } from './components/ChapterEditModal';
 import { ChapterUploadModal } from './components/ChapterUploadModal';
 import { LoginView } from './components/LoginView';
 import { PageOrderModal } from './components/PageOrderModal';
@@ -28,12 +31,13 @@ export default function App() {
   const [libFilter, setLibFilter] = useState<'all' | LibraryType>('all');
   const [showNewSeries, setShowNewSeries] = useState(false);
   const [showUploadChapter, setShowUploadChapter] = useState(false);
-  const [editingPagesChapter, setEditingPagesChapter] = useState<ChapterMeta | null>(null);
+  const [editingChapterMeta, setEditingChapterMeta] = useState<ChapterMeta | null>(null);
+  const [editingPagesChapterId, setEditingPagesChapterId] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [savingMeta, setSavingMeta] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Editable form state for active series
   const [formTitle, setFormTitle] = useState('');
   const [formLibrary, setFormLibrary] = useState<LibraryType>('manga');
   const [formAuthor, setFormAuthor] = useState('');
@@ -48,6 +52,11 @@ export default function App() {
     [seriesList, selectedId],
   );
 
+  const editingPagesChapter = useMemo(
+    () => selected?.chapters.find((c) => c.id === editingPagesChapterId) || null,
+    [selected, editingPagesChapterId],
+  );
+
   const filteredSeries = useMemo(
     () => (libFilter === 'all' ? seriesList : seriesList.filter((s) => s.library === libFilter)),
     [seriesList, libFilter],
@@ -55,15 +64,13 @@ export default function App() {
 
   function notify(type: 'ok' | 'err', text: string) {
     setToast({ type, text });
-    setTimeout(() => setToast(null), 4500);
+    setTimeout(() => setToast(null), 5000);
   }
 
   async function loadSeries() {
     const res = await api.listSeries();
     setSeriesList(res.series);
-    if (!selectedId && res.series.length > 0) {
-      setSelectedId(res.series[0].id);
-    }
+    setSelectedId((curr) => (curr && res.series.some((s) => s.id === curr) ? curr : res.series[0]?.id ?? null));
   }
 
   useEffect(() => {
@@ -125,9 +132,11 @@ export default function App() {
     try {
       const res = await api.uploadCover(selected.id, file);
       replaceSeries(res.series);
-      notify('ok', 'Portada actualizada');
+      notify('ok', 'Portada guardada (pulsa Publicar todo en Kavita para actualizarla en Kavita)');
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Error al subir portada');
+    } finally {
+      e.target.value = '';
     }
   }
 
@@ -144,6 +153,21 @@ export default function App() {
     replaceSeries(res.series);
   }
 
+  async function handleOpenPages(ch: ChapterMeta) {
+    if (!selected) return;
+    if (ch.kind === 'cbz') {
+      try {
+        const res = await api.unpackChapter(selected.id, ch.id);
+        replaceSeries(res.series);
+        setEditingPagesChapterId(ch.id);
+      } catch (err) {
+        notify('err', err instanceof Error ? err.message : 'No se pudo abrir el .cbz');
+      }
+      return;
+    }
+    setEditingPagesChapterId(ch.id);
+  }
+
   async function handlePublish(chapterId?: string) {
     if (!selected) return;
     setPublishing(true);
@@ -152,7 +176,7 @@ export default function App() {
       replaceSeries(res.series);
       notify(
         'ok',
-        `Publicado (${res.publishedCount} cap.). ${res.scan.message}`,
+        `Publicado (${res.publishedCount} cap.)${res.coverSynced ? ' • Cover actualizado en Kavita' : ''}. ${res.scan.message}`,
       );
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Error al publicar en Kavita');
@@ -161,14 +185,49 @@ export default function App() {
     }
   }
 
+  async function handleSyncFromKavita() {
+    setSyncing(true);
+    try {
+      const res = await api.syncFromKavita();
+      setSeriesList(res.series);
+      if (!selectedId && res.series.length > 0) setSelectedId(res.series[0].id);
+      notify('ok', `Sincronización completada (${res.imported} nuevas series importadas)`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Error al sincronizar');
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleWipeAll() {
+    if (
+      !confirm(
+        '¿Seguro que deseas borrar TODAS las series de Kavita y de Kavita Publisher para empezar desde cero?',
+      )
+    ) {
+      return;
+    }
+    setSyncing(true);
+    try {
+      const res = await api.wipeAll();
+      setSeriesList([]);
+      setSelectedId(null);
+      notify('ok', `Limpieza completa (${res.deletedInKavita} series eliminadas en Kavita)`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Error al limpiar');
+    } finally {
+      setSyncing(false);
+    }
+  }
+
   async function handleDeleteSeries() {
     if (!selected) return;
-    if (!confirm(`¿Eliminar el borrador de "${selected.title}" del Publisher?`)) return;
+    if (!confirm(`¿Eliminar "${selected.title}" del Publisher y su carpeta en Kavita?`)) return;
     await api.deleteSeries(selected.id);
     const remaining = seriesList.filter((s) => s.id !== selected.id);
     setSeriesList(remaining);
     setSelectedId(remaining[0]?.id ?? null);
-    notify('ok', 'Serie eliminada del Publisher');
+    notify('ok', 'Serie eliminada');
   }
 
   if (checkingAuth) {
@@ -194,7 +253,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-surface-950 text-slate-100 flex flex-col">
-      {/* Top Bar */}
       <header className="h-14 border-b border-surface-800 bg-surface-900/80 backdrop-blur px-4 sm:px-6 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-3">
           <div className="h-8 w-8 rounded-lg bg-accent-500/15 border border-accent-500/30 flex items-center justify-center text-accent-500">
@@ -203,7 +261,23 @@ export default function App() {
           <span className="font-semibold text-sm sm:text-base text-white">Kavita Publisher</span>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => void handleSyncFromKavita()}
+            disabled={syncing}
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-surface-700 px-3 py-1.5 text-xs text-slate-300 hover:text-white hover:border-surface-600"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            Importar de Kavita
+          </button>
+          <button
+            onClick={() => void handleWipeAll()}
+            disabled={syncing}
+            className="hidden md:inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs text-red-300 hover:bg-red-500/20"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Limpiar Todo
+          </button>
           <a
             href="https://kavita.salvathore.lat"
             target="_blank"
@@ -213,7 +287,7 @@ export default function App() {
             Abrir Kavita
             <ExternalLink className="h-3.5 w-3.5" />
           </a>
-          <span className="text-xs text-slate-400">
+          <span className="text-xs text-slate-400 pl-1">
             <strong className="text-slate-200">{user.username}</strong>
           </span>
           <button
@@ -239,7 +313,6 @@ export default function App() {
       )}
 
       <div className="flex-1 flex flex-col md:flex-row min-h-0">
-        {/* Sidebar: Series List */}
         <aside className="w-full md:w-80 border-b md:border-b-0 md:border-r border-surface-800 bg-surface-900/40 flex flex-col">
           <div className="p-4 border-b border-surface-800 space-y-3">
             <button
@@ -306,19 +379,17 @@ export default function App() {
           </div>
         </aside>
 
-        {/* Main Workspace */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-8">
           {!selected ? (
             <div className="h-full flex flex-col items-center justify-center text-center py-16">
               <BookOpen className="h-12 w-12 text-slate-700 mb-3" />
               <h2 className="text-lg font-medium text-slate-300">Selecciona o crea una serie</h2>
               <p className="text-sm text-slate-500 max-w-md mt-1">
-                Organiza portada, autor, sinopsis y capítulos por orden, y publícalos directo en Kavita sin usar SSH.
+                Sube imágenes en lote o archivos .cbz/.epub/.pdf, edita el orden de páginas y capítulos, elige el cover y publícalo directo en Kavita.
               </p>
             </div>
           ) : (
             <div className="max-w-5xl mx-auto space-y-6">
-              {/* Top Action Header */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h1 className="text-2xl font-bold text-white">{selected.title}</h1>
@@ -348,7 +419,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Cover + Metadata Card */}
               <section className="rounded-2xl border border-surface-800 bg-surface-900/60 p-5 grid grid-cols-1 lg:grid-cols-4 gap-6">
                 <div className="flex flex-col items-center">
                   <div className="w-44 aspect-[3/4] rounded-xl border border-surface-700 bg-surface-850 overflow-hidden flex items-center justify-center mb-3">
@@ -475,13 +545,12 @@ export default function App() {
                 </div>
               </section>
 
-              {/* Chapters Section */}
               <section className="rounded-2xl border border-surface-800 bg-surface-900/60 p-5">
                 <div className="flex items-center justify-between mb-4">
                   <div>
                     <h2 className="text-base font-semibold text-white">Capítulos ({selected.chapters.length})</h2>
                     <p className="text-xs text-slate-400">
-                      Sube imágenes en lote, .cbz, .zip, .epub o .pdf y ordénalos antes de enviar a Kavita
+                      Edita el número/orden o abre las páginas de cualquier .cbz antes de enviar a Kavita
                     </p>
                   </div>
                   <button
@@ -523,7 +592,7 @@ export default function App() {
                           </div>
 
                           <div className="min-w-0">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="text-sm font-semibold text-white">
                                 Cap. {ch.number}
                                 {ch.volume ? ` (Vol. ${ch.volume})` : ''}
@@ -551,10 +620,18 @@ export default function App() {
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2">
-                          {ch.kind === 'images' && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={() => setEditingChapterMeta(ch)}
+                            title="Editar número, volumen o título"
+                            className="inline-flex items-center gap-1 rounded-lg border border-surface-700 hover:border-surface-500 px-2.5 py-1.5 text-xs text-slate-300"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            Editar
+                          </button>
+                          {(ch.kind === 'images' || ch.kind === 'cbz') && (
                             <button
-                              onClick={() => setEditingPagesChapter(ch)}
+                              onClick={() => void handleOpenPages(ch)}
                               className="inline-flex items-center gap-1 rounded-lg border border-surface-700 hover:border-surface-500 px-2.5 py-1.5 text-xs text-slate-300"
                             >
                               <Layers className="h-3.5 w-3.5" />
@@ -617,15 +694,36 @@ export default function App() {
         />
       )}
 
+      {editingChapterMeta && selected && (
+        <ChapterEditModal
+          chapter={editingChapterMeta}
+          onClose={() => setEditingChapterMeta(null)}
+          onSave={async (chapterId, patch) => {
+            const res = await api.updateChapter(selected.id, chapterId, patch);
+            replaceSeries(res.series);
+            notify('ok', 'Capítulo actualizado (pulsa Publicar todo en Kavita)');
+          }}
+        />
+      )}
+
       {editingPagesChapter && selected && (
         <PageOrderModal
           seriesId={selected.id}
           chapter={editingPagesChapter}
-          onClose={() => setEditingPagesChapter(null)}
+          onClose={() => setEditingPagesChapterId(null)}
           onSaveOrder={async (chapterId, pageOrder) => {
             const res = await api.updateChapter(selected.id, chapterId, { pageOrder });
             replaceSeries(res.series);
-            notify('ok', 'Orden de páginas actualizado (pulsa Enviar para republicar)');
+            notify('ok', 'Orden de páginas actualizado (pulsa Enviar o Publicar)');
+          }}
+          onDeletePage={async (chapterId, filename) => {
+            const res = await api.deleteChapterPage(selected.id, chapterId, filename);
+            replaceSeries(res.series);
+          }}
+          onAddPages={async (chapterId, files) => {
+            const res = await api.addChapterPages(selected.id, chapterId, files);
+            replaceSeries(res.series);
+            notify('ok', 'Páginas agregadas');
           }}
         />
       )}

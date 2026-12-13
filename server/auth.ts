@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import type { LibraryType, SessionUser } from './types.js';
@@ -16,6 +18,14 @@ interface KavitaLoginResponse {
   token?: string;
   apiKey?: string;
   roles?: string[];
+}
+
+export interface KavitaSeriesSummary {
+  id: number;
+  name: string;
+  originalName?: string;
+  libraryId: number;
+  folderPath?: string;
 }
 
 /** Authenticates against Kavita's /api/Account/login endpoint. */
@@ -81,19 +91,61 @@ interface KavitaLibrary {
   folders?: string[];
 }
 
+export async function listKavitaLibraries(kavitaToken: string): Promise<KavitaLibrary[]> {
+  const res = await fetch(`${KAVITA_URL}/api/Library/libraries`, {
+    headers: { Authorization: `Bearer ${kavitaToken}` },
+  });
+  if (!res.ok) return [];
+  return (await res.json()) as KavitaLibrary[];
+}
+
+export async function listKavitaSeries(kavitaToken: string): Promise<KavitaSeriesSummary[]> {
+  const res = await fetch(`${KAVITA_URL}/api/Series/all-v2`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${kavitaToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) return [];
+  return (await res.json()) as KavitaSeriesSummary[];
+}
+
+export async function deleteKavitaSeries(kavitaToken: string, seriesId: number): Promise<boolean> {
+  const res = await fetch(`${KAVITA_URL}/api/Series/${seriesId}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${kavitaToken}` },
+  });
+  return res.ok;
+}
+
+export async function purgeAllKavitaSeries(kavitaToken: string): Promise<number> {
+  const series = await listKavitaSeries(kavitaToken);
+  let deleted = 0;
+  for (const s of series) {
+    if (await deleteKavitaSeries(kavitaToken, s.id)) {
+      deleted++;
+    }
+  }
+  await fetch(`${KAVITA_URL}/api/Library/scan-all?force=true`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${kavitaToken}` },
+  }).catch(() => {});
+  return deleted;
+}
+
 /** Triggers a library scan in Kavita after publishing. Never throws; returns status info. */
 export async function triggerKavitaScan(
   kavitaToken: string,
   libraryType: LibraryType,
-): Promise<{ scanned: boolean; message: string }> {
+  force = true,
+): Promise<{ scanned: boolean; message: string; libraryId?: number }> {
   try {
-    const libsRes = await fetch(`${KAVITA_URL}/api/Library/libraries`, {
-      headers: { Authorization: `Bearer ${kavitaToken}` },
-    });
-    if (!libsRes.ok) {
-      return { scanned: false, message: `Publicado en disco (escaneo automático HTTP ${libsRes.status})` };
+    const libraries = await listKavitaLibraries(kavitaToken);
+    if (libraries.length === 0) {
+      return { scanned: false, message: 'Publicado en disco (no se pudieron leer bibliotecas de Kavita)' };
     }
-    const libraries = (await libsRes.json()) as KavitaLibrary[];
     const match = libraries.find(
       (lib) =>
         lib.folders?.some((f) => f.toLowerCase().includes(`/${libraryType}`)) ||
@@ -101,16 +153,23 @@ export async function triggerKavitaScan(
     );
 
     if (match) {
-      const scanRes = await fetch(`${KAVITA_URL}/api/Library/scan?libraryId=${match.id}&force=false`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${kavitaToken}` },
-      });
+      const scanRes = await fetch(
+        `${KAVITA_URL}/api/Library/scan?libraryId=${match.id}&force=${force ? 'true' : 'false'}`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${kavitaToken}` },
+        },
+      );
       if (scanRes.ok) {
-        return { scanned: true, message: `Escaneo iniciado en biblioteca "${match.name}"` };
+        return {
+          scanned: true,
+          libraryId: match.id,
+          message: `Escaneo iniciado en biblioteca "${match.name}"`,
+        };
       }
     }
 
-    const allRes = await fetch(`${KAVITA_URL}/api/Library/scan-all?force=false`, {
+    const allRes = await fetch(`${KAVITA_URL}/api/Library/scan-all?force=${force ? 'true' : 'false'}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${kavitaToken}` },
     });
@@ -122,5 +181,51 @@ export async function triggerKavitaScan(
       scanned: false,
       message: `Publicado en disco (no se pudo notificar a Kavita: ${err instanceof Error ? err.message : 'error'})`,
     };
+  }
+}
+
+/** Pushes the local cover image directly to Kavita's /api/Upload/series-cover so the UI updates immediately. */
+export async function syncCoverToKavita(
+  kavitaToken: string,
+  libraryId: number | undefined,
+  seriesTitle: string,
+  coverFilePath: string,
+): Promise<boolean> {
+  try {
+    const buf = await fs.readFile(coverFilePath);
+    const ext = path.extname(coverFilePath).toLowerCase().replace('.', '') || 'jpeg';
+    const mime = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
+    const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+
+    const normalized = seriesTitle.trim().toLowerCase();
+    // Kavita scans asynchronously; poll briefly for the newly created/updated series
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const all = await listKavitaSeries(kavitaToken);
+      const match = all.find(
+        (s) =>
+          (libraryId === undefined || s.libraryId === libraryId) &&
+          (s.name.trim().toLowerCase() === normalized ||
+            s.originalName?.trim().toLowerCase() === normalized),
+      );
+      if (match) {
+        const res = await fetch(`${KAVITA_URL}/api/Upload/series-cover`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${kavitaToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            seriesId: match.id,
+            url: dataUrl,
+            lockCover: true,
+          }),
+        });
+        return res.ok;
+      }
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
