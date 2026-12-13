@@ -5,6 +5,7 @@ import {
   BookOpen,
   CheckCircle2,
   ExternalLink,
+  GripVertical,
   Image as ImageIcon,
   Layers,
   LogOut,
@@ -36,6 +37,8 @@ export default function App() {
   const [publishing, setPublishing] = useState(false);
   const [savingMeta, setSavingMeta] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [dragChapterIdx, setDragChapterIdx] = useState<number | null>(null);
+  const [overChapterIdx, setOverChapterIdx] = useState<number | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [formTitle, setFormTitle] = useState('');
@@ -132,7 +135,12 @@ export default function App() {
     try {
       const res = await api.uploadCover(selected.id, file);
       replaceSeries(res.series);
-      notify('ok', 'Portada guardada (pulsa Publicar todo en Kavita para actualizarla en Kavita)');
+      notify(
+        'ok',
+        res.coverSynced
+          ? 'Portada guardada y actualizada en Kavita'
+          : 'Portada guardada (pulsa Publicar todo en Kavita para enviarla a Kavita)',
+      );
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Error al subir portada');
     } finally {
@@ -140,17 +148,23 @@ export default function App() {
     }
   }
 
-  async function handleMoveChapter(idx: number, dir: -1 | 1) {
-    if (!selected) return;
+  async function handleMoveChapterTo(fromIdx: number, toIdx: number) {
+    if (!selected || fromIdx === toIdx) return;
     const next = [...selected.chapters];
-    const target = idx + dir;
-    if (target < 0 || target >= next.length) return;
-    [next[idx], next[target]] = [next[target], next[idx]];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
     const res = await api.reorderChapters(
       selected.id,
       next.map((c) => c.id),
     );
     replaceSeries(res.series);
+  }
+
+  async function handleMoveChapter(idx: number, dir: -1 | 1) {
+    if (!selected) return;
+    const target = idx + dir;
+    if (target < 0 || target >= selected.chapters.length) return;
+    await handleMoveChapterTo(idx, target);
   }
 
   async function handleOpenPages(ch: ChapterMeta) {
@@ -571,9 +585,39 @@ export default function App() {
                     {selected.chapters.map((ch, idx) => (
                       <div
                         key={ch.id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-800 bg-surface-850/80 px-4 py-3"
+                        draggable
+                        onDragStart={(e) => {
+                          setDragChapterIdx(idx);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', String(idx));
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          if (overChapterIdx !== idx) setOverChapterIdx(idx);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const from = dragChapterIdx ?? Number(e.dataTransfer.getData('text/plain'));
+                          if (!Number.isNaN(from)) {
+                            void handleMoveChapterTo(from, idx);
+                          }
+                          setDragChapterIdx(null);
+                          setOverChapterIdx(null);
+                        }}
+                        onDragEnd={() => {
+                          setDragChapterIdx(null);
+                          setOverChapterIdx(null);
+                        }}
+                        className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-surface-850/80 px-4 py-3 cursor-grab active:cursor-grabbing transition-all ${
+                          overChapterIdx === idx && dragChapterIdx !== idx
+                            ? 'border-accent-500 ring-1 ring-accent-500/40'
+                            : dragChapterIdx === idx
+                              ? 'opacity-40 border-accent-500/50'
+                              : 'border-surface-800'
+                        }`}
                       >
                         <div className="flex items-center gap-3 min-w-0">
+                          <GripVertical className="h-4 w-4 text-slate-500 shrink-0" />
                           <div className="flex flex-col">
                             <button
                               onClick={() => void handleMoveChapter(idx, -1)}

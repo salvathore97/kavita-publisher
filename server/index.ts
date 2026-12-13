@@ -188,7 +188,7 @@ app.delete('/api/series/:id', requireAuth, async (req: AuthenticatedRequest, res
   res.json({ ok: true });
 });
 
-app.post('/api/series/:id/cover', requireAuth, upload.single('cover'), async (req, res) => {
+app.post('/api/series/:id/cover', requireAuth, upload.single('cover'), async (req: AuthenticatedRequest, res) => {
   if (!req.file) {
     res.status(400).json({ error: 'Archivo de portada requerido' });
     return;
@@ -199,7 +199,18 @@ app.post('/api/series/:id/cover', requireAuth, upload.single('cover'), async (re
     res.status(404).json({ error: 'Serie no encontrada' });
     return;
   }
-  res.json({ series: updated });
+  let coverSynced = false;
+  if (updated.lastPublishedAt && updated.coverFile && req.user?.kavitaToken) {
+    const coverPath = path.resolve(seriesDir(updated.id), updated.coverFile);
+    const libs = await triggerKavitaScan(req.user.kavitaToken, updated.library, false);
+    coverSynced = await syncCoverToKavita(
+      req.user.kavitaToken,
+      libs.libraryId,
+      updated.title,
+      coverPath,
+    );
+  }
+  res.json({ series: updated, coverSynced });
 });
 
 app.get('/api/series/:id/cover', requireAuth, async (req, res) => {

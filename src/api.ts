@@ -58,7 +58,7 @@ export const api = {
   uploadCover: (id: string, file: File) => {
     const fd = new FormData();
     fd.append('cover', file);
-    return jsonReq<{ series: SeriesMeta }>(`/api/series/${id}/cover`, {
+    return jsonReq<{ series: SeriesMeta; coverSynced?: boolean }>(`/api/series/${id}/cover`, {
       method: 'POST',
       body: fd,
     });

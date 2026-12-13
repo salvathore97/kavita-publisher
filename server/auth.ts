@@ -100,16 +100,39 @@ export async function listKavitaLibraries(kavitaToken: string): Promise<KavitaLi
 }
 
 export async function listKavitaSeries(kavitaToken: string): Promise<KavitaSeriesSummary[]> {
-  const res = await fetch(`${KAVITA_URL}/api/Series/all-v2`, {
+  const res = await fetch(`${KAVITA_URL}/api/Series/all-v2?PageNumber=1&PageSize=200`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${kavitaToken}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({}),
+    body: JSON.stringify({
+      statements: [],
+      combination: 0,
+      limitTo: 0,
+      sortOptions: { sortField: 1, isAscending: true },
+    }),
   });
+  if (res.ok) {
+    const data = (await res.json()) as KavitaSeriesSummary[];
+    if (Array.isArray(data)) return data;
+  }
+  return [];
+}
+
+async function searchKavitaSeries(
+  kavitaToken: string,
+  query: string,
+): Promise<Array<{ seriesId: number; name: string; originalName?: string; libraryId: number }>> {
+  const res = await fetch(
+    `${KAVITA_URL}/api/Search/search?queryString=${encodeURIComponent(query)}`,
+    { headers: { Authorization: `Bearer ${kavitaToken}` } },
+  );
   if (!res.ok) return [];
-  return (await res.json()) as KavitaSeriesSummary[];
+  const data = (await res.json()) as {
+    series?: Array<{ seriesId: number; name: string; originalName?: string; libraryId: number }>;
+  };
+  return Array.isArray(data.series) ? data.series : [];
 }
 
 export async function deleteKavitaSeries(kavitaToken: string, seriesId: number): Promise<boolean> {
@@ -184,7 +207,32 @@ export async function triggerKavitaScan(
   }
 }
 
-/** Pushes the local cover image directly to Kavita's /api/Upload/series-cover so the UI updates immediately. */
+async function findKavitaSeriesId(
+  kavitaToken: string,
+  libraryId: number | undefined,
+  seriesTitle: string,
+): Promise<number | null> {
+  const normalized = seriesTitle.trim().toLowerCase();
+  const all = await listKavitaSeries(kavitaToken);
+  const exact = all.find(
+    (s) =>
+      (libraryId === undefined || s.libraryId === libraryId) &&
+      (s.name.trim().toLowerCase() === normalized ||
+        s.originalName?.trim().toLowerCase() === normalized),
+  );
+  if (exact) return exact.id;
+
+  const searched = await searchKavitaSeries(kavitaToken, seriesTitle);
+  const sMatch = searched.find(
+    (s) =>
+      (libraryId === undefined || s.libraryId === libraryId) &&
+      (s.name.trim().toLowerCase() === normalized ||
+        s.originalName?.trim().toLowerCase() === normalized),
+  );
+  return sMatch ? sMatch.seriesId : null;
+}
+
+/** Uploads the cover via Kavita's 2-step upload API (upload-by-file -> upload/series) and locks it. */
 export async function syncCoverToKavita(
   kavitaToken: string,
   libraryId: number | undefined,
@@ -193,38 +241,52 @@ export async function syncCoverToKavita(
 ): Promise<boolean> {
   try {
     const buf = await fs.readFile(coverFilePath);
-    const ext = path.extname(coverFilePath).toLowerCase().replace('.', '') || 'jpeg';
-    const mime = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
-    const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+    const ext = path.extname(coverFilePath).toLowerCase() || '.jpg';
+    const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
 
-    const normalized = seriesTitle.trim().toLowerCase();
-    // Kavita scans asynchronously; poll briefly for the newly created/updated series
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const all = await listKavitaSeries(kavitaToken);
-      const match = all.find(
-        (s) =>
-          (libraryId === undefined || s.libraryId === libraryId) &&
-          (s.name.trim().toLowerCase() === normalized ||
-            s.originalName?.trim().toLowerCase() === normalized),
-      );
-      if (match) {
-        const res = await fetch(`${KAVITA_URL}/api/Upload/series-cover`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${kavitaToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            seriesId: match.id,
-            url: dataUrl,
-            lockCover: true,
-          }),
-        });
-        return res.ok;
-      }
-      await new Promise((r) => setTimeout(r, 1200));
+    let seriesId: number | null = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      seriesId = await findKavitaSeriesId(kavitaToken, libraryId, seriesTitle);
+      if (seriesId !== null) break;
+      await new Promise((r) => setTimeout(r, 1500));
     }
-    return false;
+    if (seriesId === null) return false;
+
+    const form = new FormData();
+    form.append('file', new Blob([buf], { type: mime }), `cover${ext}`);
+
+    const uploadRes = await fetch(`${KAVITA_URL}/api/upload/upload-by-file`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${kavitaToken}` },
+      body: form,
+    });
+    if (!uploadRes.ok) return false;
+
+    const rawBody = await uploadRes.text();
+    let fileName = rawBody.trim().replace(/^"|"$/g, '');
+    try {
+      const parsed = JSON.parse(rawBody) as { fileName?: string; filename?: string };
+      if (typeof parsed === 'string') fileName = parsed;
+      else if (parsed.fileName) fileName = parsed.fileName;
+      else if (parsed.filename) fileName = parsed.filename;
+    } catch {
+      // Plain text response already handled above
+    }
+    if (!fileName) return false;
+
+    const applyRes = await fetch(`${KAVITA_URL}/api/upload/series`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${kavitaToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        id: seriesId,
+        fileName,
+        lockCover: true,
+      }),
+    });
+    return applyRes.ok;
   } catch {
     return false;
   }

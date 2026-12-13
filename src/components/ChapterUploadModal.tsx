@@ -1,5 +1,5 @@
 import { useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
-import { ArrowDown, ArrowUp, FileArchive, ImagePlus, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, FileArchive, GripVertical, ImagePlus, Trash2, X } from 'lucide-react';
 
 interface ChapterUploadModalProps {
   nextChapterNumber: string;
@@ -21,6 +21,8 @@ export function ChapterUploadModal({ nextChapterNumber, onClose, onUpload }: Cha
   const [volume, setVolume] = useState('1');
   const [title, setTitle] = useState('');
   const [files, setFiles] = useState<File[]>([]);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [overIdx, setOverIdx] = useState<number | null>(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState('');
 
@@ -161,15 +163,50 @@ export function ChapterUploadModal({ nextChapterNumber, onClose, onUpload }: Cha
                 {files.map((f, idx) => (
                   <div
                     key={`${f.name}-${idx}`}
-                    className="flex items-center justify-between rounded-lg bg-surface-900 px-3 py-1.5 text-xs"
+                    draggable={!isSingleArchive}
+                    onDragStart={(e) => {
+                      setDragIdx(idx);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(idx));
+                    }}
+                    onDragOver={(e) => {
+                      if (isSingleArchive) return;
+                      e.preventDefault();
+                      if (overIdx !== idx) setOverIdx(idx);
+                    }}
+                    onDrop={(e) => {
+                      if (isSingleArchive) return;
+                      e.preventDefault();
+                      const from = dragIdx ?? Number(e.dataTransfer.getData('text/plain'));
+                      if (!Number.isNaN(from) && from !== idx) {
+                        setFiles((prev) => {
+                          const next = [...prev];
+                          const [moved] = next.splice(from, 1);
+                          next.splice(idx, 0, moved);
+                          return next;
+                        });
+                      }
+                      setDragIdx(null);
+                      setOverIdx(null);
+                    }}
+                    onDragEnd={() => {
+                      setDragIdx(null);
+                      setOverIdx(null);
+                    }}
+                    className={`flex items-center justify-between rounded-lg bg-surface-900 px-3 py-1.5 text-xs ${
+                      !isSingleArchive ? 'cursor-grab active:cursor-grabbing' : ''
+                    } ${overIdx === idx && dragIdx !== idx ? 'ring-1 ring-accent-500' : ''}`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       {isSingleArchive ? (
                         <FileArchive className="h-4 w-4 text-accent-500 shrink-0" />
                       ) : (
-                        <span className="text-slate-500 font-mono w-6 shrink-0">
-                          {String(idx + 1).padStart(2, '0')}
-                        </span>
+                        <>
+                          <GripVertical className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                          <span className="text-slate-500 font-mono w-6 shrink-0">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                        </>
                       )}
                       <span className="truncate text-slate-200">{f.name}</span>
                       <span className="text-slate-500 shrink-0">

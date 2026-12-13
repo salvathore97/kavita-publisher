@@ -416,6 +416,21 @@ export async function saveSeriesCover(seriesId: string, tempFilePath: string, or
   meta.coverFile = coverFilename;
   meta.updatedAt = new Date().toISOString();
   await writeSeriesMeta(meta);
+
+  if (meta.lastPublishedAt) {
+    const targetDir = path.join(LIBRARY_DIRS[meta.library], sanitizeName(meta.title));
+    try {
+      await fs.mkdir(targetDir, { recursive: true });
+      for (const existingFile of await fs.readdir(targetDir)) {
+        if (/^cover\./i.test(existingFile)) {
+          await fs.rm(path.join(targetDir, existingFile), { force: true });
+        }
+      }
+      await fs.copyFile(dest, path.join(targetDir, coverFilename));
+    } catch {
+      // Ignore if target folder not yet created
+    }
+  }
   return meta;
 }
 
